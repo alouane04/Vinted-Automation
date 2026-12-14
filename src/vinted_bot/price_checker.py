@@ -1,122 +1,309 @@
 """
-Price Checker — best-effort search of Vinted for similar items
-to provide competitive pricing data.
-
-Falls back gracefully when Vinted blocks the request (anti-bot).
+Price Checker — scrapes Vinted catalog HTML via HTTP/2 curl + cookie jar
+to bypass Cloudflare 403 and compute real market statistics (p25, median, min, max, ♥).
 """
 
+from __future__ import annotations
+
 import logging
-from urllib.parse import quote
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import tempfile
+import threading
+import time
+import unicodedata
+from urllib.parse import quote_plus
 
 import requests
+from bs4 import BeautifulSoup
 
 from .config import VINTED_BASE_URL
 
 logger = logging.getLogger(__name__)
 
+NOISE_WORDS = (
+    "pour piece",
+    "pour pieces",
+    "hs",
+    "casse",
+    "cassee",
+    "boite vide",
+    "carton vide",
+    "notice",
+    "manuel",
+    "piece detachee",
+    "pieces detachees",
+    "telecommande seule",
+    "cable seul",
+    "chargeur seul",
+)
+
+
+def _normalize(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", (text or "").lower())
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
+def _percentile(sorted_vals: list[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    idx = (len(sorted_vals) - 1) * pct
+    lo = int(idx)
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    frac = idx - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
 
 class VintedPriceChecker:
-    """Search Vinted catalogue and return price statistics."""
+    """Search Vinted catalogue HTML and return competitive pricing statistics."""
 
-    def __init__(self) -> None:
+    USER_AGENT = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/141.0.0.0 Safari/537.36"
+    )
+
+    def __init__(
+        self,
+        timeout: int = 15,
+        cache_ttl_sec: int = 900,
+        cookie_file: str | None = None,
+    ) -> None:
+        self.timeout = timeout
+        self.cache_ttl_sec = cache_ttl_sec
+        self.cookie_file = cookie_file or os.path.join(
+            tempfile.gettempdir(), "vinted_bot_cookies.txt"
+        )
+        self._curl_path = shutil.which("curl")
+        self._lock = threading.Lock()
+        self._cache: dict[str, tuple[float, list[dict]]] = {}
         self.session = requests.Session()
         self.session.headers.update(
             {
-                "User-Agent": (
-                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/125.0.0.0 Safari/537.36"
-                ),
-                "Accept": ("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
-                "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.7",
+                "User-Agent": self.USER_AGENT,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8",
             }
         )
-        self._ready = False
 
-    # ── session bootstrap ─────────────────────────────────
+    @staticmethod
+    def build_search_url(query: str) -> str:
+        return f"{VINTED_BASE_URL}/catalog?search_text={quote_plus(query.strip())}"
 
-    def _init_session(self) -> None:
-        """Visit Vinted homepage to obtain session cookies."""
-        try:
-            r = self.session.get(VINTED_BASE_URL, timeout=10, allow_redirects=True)
-            self._ready = r.status_code == 200
-            if self._ready:
-                logger.info("Vinted session initialised")
-            else:
-                logger.warning("Vinted returned HTTP %s on init", r.status_code)
-        except Exception as exc:
-            logger.warning("Vinted session init failed: %s", exc)
-            self._ready = False
+    def _fetch_html(self, url: str) -> tuple[int, str]:
+        if self._curl_path:
+            cmd = [
+                self._curl_path,
+                "-sS",
+                "-L",
+                "--max-time",
+                str(self.timeout),
+                "-b",
+                self.cookie_file,
+                "-c",
+                self.cookie_file,
+                "-w",
+                "\n%{http_code}",
+                url,
+                "-H",
+                f"User-Agent: {self.USER_AGENT}",
+                "-H",
+                "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "-H",
+                "Accept-Language: fr-FR,fr;q=0.9,en;q=0.8",
+            ]
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=self.timeout + 5,
+                check=False,
+            )
+            if proc.returncode != 0:
+                err_msg = proc.stderr.decode("utf-8", errors="ignore").strip()
+                raise RuntimeError(f"curl error ({proc.returncode}): {err_msg or 'network error'}")
+            raw = proc.stdout.decode("utf-8", errors="ignore")
+            if "\n" not in raw:
+                raise RuntimeError("Réponse vide de Vinted")
+            html_text, code_str = raw.rsplit("\n", 1)
+            return int(code_str.strip()), html_text
+
+        resp = self.session.get(url, timeout=self.timeout)
+        return resp.status_code, resp.text
+
+    def _search_single_query(self, query: str, limit: int = 35) -> tuple[int, list[dict]]:
+        cache_key = f"{_normalize(query)}:{limit}"
+        now = time.time()
+        with self._lock:
+            cached = self._cache.get(cache_key)
+            if cached and (now - cached[0]) < self.cache_ttl_sec:
+                return 200, cached[1]
+
+            url = self.build_search_url(query)
+            status_code, html_text = self._fetch_html(url)
+            if status_code != 200:
+                return status_code, []
+
+            parsed = self.parse_catalog_html(html_text, limit=limit)
+            self._cache[cache_key] = (time.time(), parsed)
+            return 200, parsed
 
     # ── public API ────────────────────────────────────────
 
-    def search_prices(self, search_query: str) -> dict:
+    def search_prices(
+        self,
+        search_query: str | list[str] | None,
+        min_matches: int = 2,
+    ) -> dict:
         """
-        Return price statistics for items matching *search_query*.
+        Return price statistics for items matching *search_query* (or list of fallback queries).
 
-        Always returns a dict.  Check ``result["found"]`` to know whether
-        real market data is available.
+        Always returns a dict. Check ``result["found"]`` to know whether real market data exists.
         """
-        if not search_query or not search_query.strip():
+        if isinstance(search_query, str):
+            queries = [search_query.strip()] if search_query.strip() else []
+        elif isinstance(search_query, list):
+            queries = [str(q).strip() for q in search_query if q and str(q).strip()]
+        else:
+            queries = []
+
+        if not queries:
             return self._fallback("Pas de termes de recherche disponibles")
 
-        if not self._ready:
-            self._init_session()
-        if not self._ready:
-            return self._fallback("Connexion à Vinted impossible")
+        best: dict | None = None
+        last_status = 0
 
         try:
-            self.session.headers["Accept"] = "application/json, text/plain, */*"
-            r = self.session.get(
-                f"{VINTED_BASE_URL}/api/v2/catalog/items",
-                params={
-                    "search_text": search_query.strip(),
-                    "order": "relevance",
-                    "per_page": "20",
-                },
-                timeout=10,
-            )
-            # Restore default accept
-            self.session.headers["Accept"] = (
-                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-            )
+            for query in queries:
+                status_code, raw_items = self._search_single_query(query)
+                last_status = status_code
+                if status_code != 200:
+                    continue
 
-            if r.status_code != 200:
+                clean = [
+                    it
+                    for it in raw_items
+                    if not any(noise in _normalize(it.get("title", "")) for noise in NOISE_WORDS)
+                ]
+                if not clean and raw_items:
+                    clean = raw_items
+
+                prices = sorted(it["price_eur"] for it in clean if it.get("price_eur") is not None)
+                if not prices:
+                    continue
+
+                favs = [it.get("favorites", 0) for it in clean]
+                summary = {
+                    "found": True,
+                    "query_used": query,
+                    "count": len(prices),
+                    "min": round(min(prices), 2),
+                    "max": round(max(prices), 2),
+                    "p25": round(_percentile(prices, 0.25), 2),
+                    "avg": round(sum(prices) / len(prices), 2),
+                    "median": round(statistics.median(prices), 2),
+                    "avg_favorites": round(sum(favs) / len(favs), 1) if favs else 0.0,
+                    "search_url": self.build_search_url(query),
+                }
+                if best is None or summary["count"] > best["count"]:
+                    best = summary
+                if summary["count"] >= min_matches:
+                    return summary
+
+            if best is not None:
+                return best
+
+            if last_status and last_status != 200:
                 reason = {
                     401: "Session expirée",
-                    403: "Bloqué par l'anti-bot Vinted",
-                }.get(r.status_code, f"Erreur HTTP {r.status_code}")
+                    403: "Bloqué par l'anti-bot Vinted (HTTP 403)",
+                }.get(last_status, f"Erreur HTTP {last_status}")
                 return self._fallback(reason)
 
-            prices = self._extract_prices(r.json())
-            if not prices:
-                return self._fallback("Aucun prix exploitable trouvé")
+            return self._fallback("Aucun article similaire trouvé sur Vinted")
 
-            prices.sort()
-            n = len(prices)
-            search_url = f"{VINTED_BASE_URL}/catalog?search_text={quote(search_query.strip())}"
-
-            return {
-                "found": True,
-                "count": n,
-                "min": round(min(prices), 2),
-                "max": round(max(prices), 2),
-                "avg": round(sum(prices) / n, 2),
-                "median": round(prices[n // 2], 2),
-                "search_url": search_url,
-            }
-
-        except requests.Timeout:
-            return self._fallback("Timeout lors de la recherche")
+        except subprocess.TimeoutExpired:
+            return self._fallback("Timeout lors de la recherche Vinted")
         except Exception as exc:
             logger.error("Price search error: %s", exc)
             return self._fallback(str(exc)[:120])
 
-    # ── helpers ───────────────────────────────────────────
+    # ── HTML + JSON parsers ───────────────────────────────
+
+    @staticmethod
+    def parse_catalog_html(html_text: str, limit: int = 35) -> list[dict]:
+        """Parse Vinted catalog HTML grid items into title, price_eur, favorites, and URL."""
+        soup = BeautifulSoup(html_text, "html.parser")
+        cards = soup.select('[data-testid="grid-item"]')
+        results: list[dict] = []
+
+        for card in cards[:limit]:
+            overlay = card.select_one('a[data-testid$="--overlay-link"]')
+            if not overlay:
+                continue
+
+            href = overlay.get("href") or ""
+            full_url = href if href.startswith("http") else f"{VINTED_BASE_URL}{href}"
+
+            title_div = overlay.find("div", title=True)
+            summary = (
+                title_div["title"]
+                if title_div and title_div.get("title")
+                else " ".join(overlay.stripped_strings)
+            )
+
+            prices = re.findall(r"(\d[\d\s]*[.,]\d{2})\s*€", summary)
+            seller_price: float | None = None
+            if prices:
+                try:
+                    seller_price = float(prices[0].replace(" ", "").replace(",", "."))
+                except ValueError:
+                    seller_price = None
+
+            if seller_price is None:
+                m_price = re.search(r"(\d[\d\s]*[.,]\d{2})\s*€", " ".join(card.stripped_strings))
+                if m_price:
+                    try:
+                        seller_price = float(m_price.group(1).replace(" ", "").replace(",", "."))
+                    except ValueError:
+                        seller_price = None
+
+            if seller_price is None or seller_price <= 0:
+                continue
+
+            title = re.split(
+                r",\s*(?:marque:|état:|etat:|\d)",
+                summary,
+                maxsplit=1,
+                flags=re.IGNORECASE,
+            )[0].strip()
+
+            favorites = 0
+            fav_btn = card.select_one('button[data-testid$="--favourite"]')
+            if fav_btn:
+                aria = fav_btn.get("aria-label") or fav_btn.get_text(" ", strip=True)
+                m_fav = re.search(r"(\d+)", aria)
+                if m_fav:
+                    favorites = int(m_fav.group(1))
+
+            results.append(
+                {
+                    "title": title,
+                    "price_eur": seller_price,
+                    "favorites": favorites,
+                    "url": full_url,
+                }
+            )
+
+        return results
 
     @staticmethod
     def _extract_prices(data: dict) -> list[float]:
-        """Pull numeric prices from the Vinted JSON response."""
+        """Pull numeric prices from legacy Vinted JSON payloads (kept for compatibility)."""
         prices: list[float] = []
         for item in data.get("items", []):
             try:
