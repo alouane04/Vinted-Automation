@@ -2,19 +2,13 @@
 """
 Vinted Auto-Listing Bot
 ━━━━━━━━━━━━━━━━━━━━━━
-Send clothing photos via Telegram → get a ready-to-paste Vinted listing.
-
-Features
---------
-• Single or multi-photo analysis (send several at once)
-• AI-powered listing generation (Google Gemini Vision)
-• Market price comparison on Vinted
-• Copy-pasteable fields formatted for mobile
+Send item photos via Telegram → get a ready-to-paste Vinted listing.
 """
 
 from __future__ import annotations
 
 import contextlib
+import html
 import logging
 import threading
 import time
@@ -51,13 +45,9 @@ def _create_bot() -> telebot.TeleBot:
     price_checker = VintedPriceChecker()
     fmt = ListingFormatter()
 
-    # ══════════════════════════════════════════════════════
-    #  Handlers
-    # ══════════════════════════════════════════════════════
-
     @bot.message_handler(commands=["start", "help"])
     def cmd_start(message: telebot.types.Message) -> None:
-        bot.send_message(message.chat.id, fmt.format_welcome(), parse_mode="Markdown")
+        bot.send_message(message.chat.id, fmt.format_welcome(), parse_mode="HTML")
 
     @bot.message_handler(content_types=["photo"])
     def on_photo(message: telebot.types.Message) -> None:
@@ -82,10 +72,10 @@ def _create_bot() -> telebot.TeleBot:
     def on_text(message: telebot.types.Message) -> None:
         bot.reply_to(
             message,
-            "📸 Envoyez-moi une *photo* d'un article pour générer une annonce Vinted !\n\n"
-            "💡 Vous pouvez ajouter un commentaire avec la photo "
-            "(ex: _marque, taille, état_)",
-            parse_mode="Markdown",
+            "📸 Envoyez-moi une <b>photo</b> (ou plusieurs d'un coup) pour générer une annonce Vinted !\n\n"
+            "💡 Vous pouvez ajouter une légende avec la photo "
+            "(ex: <i>marque, taille/diamètre, état</i>)",
+            parse_mode="HTML",
         )
 
     return bot
@@ -121,8 +111,7 @@ def _process_photos(
 ) -> None:
     """Download photos → AI analysis → price check → send listing."""
     photo_count = len(messages)
-
-    status = bot.send_message(chat_id, fmt.format_processing(photo_count), parse_mode="Markdown")
+    status = bot.send_message(chat_id, fmt.format_processing(photo_count), parse_mode="HTML")
 
     try:
         # 1. Download all photos (highest resolution available)
@@ -140,16 +129,19 @@ def _process_photos(
 
         # 2. AI analysis
         listing = ai.analyze_item(images, user_hint)
-        logger.info("AI listing generated: %s", listing.get("titre", "?"))
+        logger.info(
+            "AI listing generated (%s): %s",
+            listing.get("_model_used", "?"),
+            listing.get("titre", "?"),
+        )
 
-        # 3. Price comparison (best-effort)
-        search_q = listing.get("recherche_vinted", "")
-        if not search_q:
-            brand = listing.get("marque", "")
-            titre = listing.get("titre", "")
-            search_q = f"{brand} {titre}".strip()
-
-        price_data = price_checker.search_prices(search_q)
+        # 3. Price comparison (best-effort across primary + alternative queries)
+        queries = [
+            listing.get("recherche_vinted", ""),
+            listing.get("recherche_alternative", ""),
+            f"{listing.get('marque', '')} {listing.get('titre', '')}".strip(),
+        ]
+        price_data = price_checker.search_prices([q for q in queries if q and q.strip()])
 
         # 4. Format & send
         result = fmt.format_listing(listing, price_data)
@@ -166,28 +158,37 @@ def _process_photos(
                 fmt.format_error(str(exc)),
                 chat_id,
                 status.message_id,
-                parse_mode="Markdown",
+                parse_mode="HTML",
             )
         except Exception:
-            bot.send_message(chat_id, fmt.format_error(str(exc)), parse_mode="Markdown")
+            bot.send_message(chat_id, fmt.format_error(str(exc)), parse_mode="HTML")
 
 
 def _send_long(bot: telebot.TeleBot, chat_id: int, text: str, limit: int = 4096) -> None:
-    """Send a message, splitting at newlines if it exceeds Telegram's limit."""
+    """Send an HTML message, splitting cleanly if it exceeds Telegram's limit."""
     if len(text) <= limit:
-        bot.send_message(chat_id, text, parse_mode="Markdown", disable_web_page_preview=True)
+        bot.send_message(chat_id, text, parse_mode="HTML", disable_web_page_preview=True)
         return
 
+    chunks: list[str] = []
     buf = ""
     for line in text.split("\n"):
         if len(buf) + len(line) + 1 > limit:
-            bot.send_message(chat_id, buf, parse_mode="Markdown", disable_web_page_preview=True)
-            time.sleep(0.3)
+            chunks.append(buf)
             buf = line
         else:
             buf += ("\n" if buf else "") + line
     if buf:
-        bot.send_message(chat_id, buf, parse_mode="Markdown", disable_web_page_preview=True)
+        chunks.append(buf)
+
+    for idx, chunk in enumerate(chunks):
+        try:
+            bot.send_message(chat_id, chunk, parse_mode="HTML", disable_web_page_preview=True)
+        except Exception:
+            # Fallback plain text if a <pre> block got split mid-tag
+            bot.send_message(chat_id, html.unescape(chunk), disable_web_page_preview=True)
+        if idx < len(chunks) - 1:
+            time.sleep(0.3)
 
 
 # ══════════════════════════════════════════════════════════
