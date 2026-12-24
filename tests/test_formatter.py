@@ -28,6 +28,7 @@ def sample_listing():
         "etat": "Très bon état",
         "couleurs": ["Bleu marine"],
         "matiere": "Coton",
+        "colis_format": "Moyen colis (500g – 2kg)",
         "prix_suggere": {
             "min": 20,
             "max": 35,
@@ -67,8 +68,14 @@ class TestFormatListing:
 
     def test_contains_all_fields(self, fmt, sample_listing):
         result = fmt.format_listing(sample_listing)
-        for field in ["Ralph Lauren", "Coton", "Très bon état", "Bleu marine"]:
+        for field in ["Ralph Lauren", "Coton", "Très bon état", "Bleu marine", "Moyen colis"]:
             assert field in result, f"Missing field: {field}"
+
+    def test_escapes_html_special_chars(self, fmt, sample_listing):
+        sample_listing["description"] = "État <neuf> & taille_M #test_tag"
+        result = fmt.format_listing(sample_listing)
+        assert "&lt;neuf&gt; &amp; taille_M" in result
+        assert "<b>" in result
 
     def test_contains_price(self, fmt, sample_listing):
         result = fmt.format_listing(sample_listing)
@@ -80,6 +87,7 @@ class TestFormatListing:
         assert "COMPARAISON MARCHÉ" in result
         assert "15 articles similaires" in result
         assert "12.0€" in result
+        assert "https://www.vinted.fr/catalog?search_text=ralph+lauren+pull" in result
 
     def test_without_market_prices(self, fmt, sample_listing):
         fallback = {"found": False, "reason": "Connexion impossible"}

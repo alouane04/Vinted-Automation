@@ -1,5 +1,7 @@
 """Tests for the VintedPriceChecker (price extraction / fallback logic)."""
 
+from unittest.mock import patch
+
 from vinted_bot.price_checker import VintedPriceChecker
 
 # ── _extract_prices ───────────────────────────────────────
@@ -85,3 +87,49 @@ class TestSearchPricesEdgeCases:
         # noinspection PyTypeChecker
         result = checker.search_prices(None)
         assert result["found"] is False
+
+
+SAMPLE_HTML = """
+<div data-testid="grid-item">
+  <a data-testid="i1--overlay-link" href="/items/101-faitout">
+    <div title="Faitout inox Tefal 24cm, marque: Tefal, état: Très bon état, 12.00 €, 13.30 €"></div>
+  </a>
+  <button data-testid="i1--favourite" aria-label="11 favoris">11</button>
+</div>
+<div data-testid="grid-item">
+  <a data-testid="i2--overlay-link" href="/items/102-cocotte">
+    <div title="Cocotte fonte, marque: Staub, état: Bon état, 20.00 €, 21.70 €"></div>
+  </a>
+  <button data-testid="i2--favourite" aria-label="5 favoris">5</button>
+</div>
+<div data-testid="grid-item">
+  <a data-testid="i3--overlay-link" href="/items/103-casserole-hs">
+    <div title="Casserole pour pieces hs, marque: Tefal, état: Satisfaisant, 2.00 €, 3.00 €"></div>
+  </a>
+</div>
+"""
+
+
+class TestHtmlParsingAndCurl:
+    def test_parse_catalog_html_extracts_items_and_favorites(self):
+        items = VintedPriceChecker.parse_catalog_html(SAMPLE_HTML)
+        assert len(items) == 3
+        assert items[0]["price_eur"] == 12.0
+        assert items[0]["favorites"] == 11
+        assert items[1]["price_eur"] == 20.0
+
+    def test_search_prices_filters_noise_and_computes_stats(self):
+        checker = VintedPriceChecker()
+        with patch.object(checker, "_fetch_html", return_value=(200, SAMPLE_HTML)) as mock_fetch:
+            res = checker.search_prices(["faitout tefal", "faitout"], min_matches=2)
+            assert res["found"] is True
+            assert res["count"] == 2
+            assert res["min"] == 12.0
+            assert res["max"] == 20.0
+            assert res["median"] == 16.0
+            assert res["avg_favorites"] == 8.0
+            assert mock_fetch.call_count == 1
+            # Second call hits cache
+            res2 = checker.search_prices("faitout tefal", min_matches=2)
+            assert res2["median"] == 16.0
+            assert mock_fetch.call_count == 1

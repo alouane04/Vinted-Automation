@@ -98,7 +98,10 @@ class TestBuildPrompt:
         prompt = VintedAIEngine._build_prompt(None, 1)
         assert '"titre"' in prompt
         assert '"prix_suggere"' in prompt
+        assert '"colis_format"' in prompt
+        assert '"recherche_alternative"' in prompt
 
     def test_french_rules(self):
         prompt = VintedAIEngine._build_prompt(None, 1)
         assert "RÈGLES" in prompt
+        assert "cuisine" in prompt
