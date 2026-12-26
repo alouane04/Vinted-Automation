@@ -15,11 +15,16 @@ import time
 from collections import defaultdict
 
 import telebot
+from telebot import apihelper
 
 from .ai_engine import VintedAIEngine
 from .config import TELEGRAM_BOT_TOKEN, validate_config
 from .formatter import ListingFormatter
 from .price_checker import VintedPriceChecker
+
+# ── Telegram HTTP timeouts ────────────────────────────────
+apihelper.CONNECT_TIMEOUT = 15
+apihelper.READ_TIMEOUT = 30
 
 # ── logging ───────────────────────────────────────────────
 logging.basicConfig(
@@ -101,6 +106,20 @@ def _process_group(
         _process_photos(bot, ai, price_checker, fmt, messages, chat_id)
 
 
+def _with_retry(fn, *args, retries: int = 3, delay: float = 1.5, **kwargs):
+    """Retry transient Telegram API/network timeouts before giving up."""
+    last_err: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:
+            last_err = exc
+            if attempt < retries:
+                logger.warning("Telegram call retry %d/%d: %s", attempt, retries, exc)
+                time.sleep(delay * attempt)
+    raise last_err  # type: ignore[misc]
+
+
 def _process_photos(
     bot: telebot.TeleBot,
     ai: VintedAIEngine,
@@ -111,7 +130,17 @@ def _process_photos(
 ) -> None:
     """Download photos → AI analysis → price check → send listing."""
     photo_count = len(messages)
-    status = bot.send_message(chat_id, fmt.format_processing(photo_count), parse_mode="HTML")
+    status = None
+    try:
+        status = _with_retry(
+            bot.send_message,
+            chat_id,
+            fmt.format_processing(photo_count),
+            parse_mode="HTML",
+            retries=2,
+        )
+    except Exception as exc:
+        logger.warning("Could not send processing indicator: %s", exc)
 
     try:
         # 1. Download all photos (highest resolution available)
@@ -120,8 +149,8 @@ def _process_photos(
 
         for msg in messages:
             fid = msg.photo[-1].file_id
-            info = bot.get_file(fid)
-            images.append(bot.download_file(info.file_path))
+            info = _with_retry(bot.get_file, fid)
+            images.append(_with_retry(bot.download_file, info.file_path))
             if user_hint is None and msg.caption:
                 user_hint = msg.caption
 
@@ -146,28 +175,42 @@ def _process_photos(
         # 4. Format & send
         result = fmt.format_listing(listing, price_data)
 
-        with contextlib.suppress(Exception):
-            bot.delete_message(chat_id, status.message_id)
+        if status is not None:
+            with contextlib.suppress(Exception):
+                bot.delete_message(chat_id, status.message_id)
 
         _send_long(bot, chat_id, result)
 
     except Exception as exc:
         logger.error("Processing failed: %s", exc, exc_info=True)
-        try:
-            bot.edit_message_text(
-                fmt.format_error(str(exc)),
-                chat_id,
-                status.message_id,
-                parse_mode="HTML",
-            )
-        except Exception:
-            bot.send_message(chat_id, fmt.format_error(str(exc)), parse_mode="HTML")
+        err_text = fmt.format_error(str(exc))
+        if status is not None:
+            try:
+                _with_retry(
+                    bot.edit_message_text,
+                    err_text,
+                    chat_id,
+                    status.message_id,
+                    parse_mode="HTML",
+                    retries=2,
+                )
+                return
+            except Exception:
+                pass
+        with contextlib.suppress(Exception):
+            _with_retry(bot.send_message, chat_id, err_text, parse_mode="HTML", retries=2)
 
 
 def _send_long(bot: telebot.TeleBot, chat_id: int, text: str, limit: int = 4096) -> None:
     """Send an HTML message, splitting cleanly if it exceeds Telegram's limit."""
     if len(text) <= limit:
-        bot.send_message(chat_id, text, parse_mode="HTML", disable_web_page_preview=True)
+        _with_retry(
+            bot.send_message,
+            chat_id,
+            text,
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
         return
 
     chunks: list[str] = []
@@ -183,10 +226,23 @@ def _send_long(bot: telebot.TeleBot, chat_id: int, text: str, limit: int = 4096)
 
     for idx, chunk in enumerate(chunks):
         try:
-            bot.send_message(chat_id, chunk, parse_mode="HTML", disable_web_page_preview=True)
+            _with_retry(
+                bot.send_message,
+                chat_id,
+                chunk,
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+                retries=2,
+            )
         except Exception:
             # Fallback plain text if a <pre> block got split mid-tag
-            bot.send_message(chat_id, html.unescape(chunk), disable_web_page_preview=True)
+            _with_retry(
+                bot.send_message,
+                chat_id,
+                html.unescape(chunk),
+                disable_web_page_preview=True,
+                retries=2,
+            )
         if idx < len(chunks) - 1:
             time.sleep(0.3)
 

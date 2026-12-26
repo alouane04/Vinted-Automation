@@ -76,7 +76,7 @@ class VintedAIEngine:
 
     def __init__(self) -> None:
         http_opts = types.HttpOptions(
-            timeout=30000,
+            timeout=45000,
             retry_options=types.HttpRetryOptions(attempts=1),
         )
         self.client = genai.Client(api_key=GEMINI_API_KEY, http_options=http_opts)
