@@ -133,3 +133,19 @@ class TestHtmlParsingAndCurl:
             res2 = checker.search_prices("faitout tefal", min_matches=2)
             assert res2["median"] == 16.0
             assert mock_fetch.call_count == 1
+
+    def test_session_refresh_resets_cookie_jar_and_retries(self, tmp_path):
+        cookie_path = tmp_path / "cookies.txt"
+        cookie_path.write_text("expired")
+        checker = VintedPriceChecker(cookie_file=str(cookie_path))
+        refresh_html = "<html><head><title>Session refresh</title></head></html>"
+        with patch.object(
+            checker,
+            "_fetch_html",
+            side_effect=[(200, refresh_html), (200, SAMPLE_HTML)],
+        ) as mock_fetch:
+            res = checker.search_prices(["faitout tefal"], min_matches=2)
+        assert mock_fetch.call_count == 2
+        assert not cookie_path.exists()
+        assert res["found"] is True
+        assert res["median"] == 16.0

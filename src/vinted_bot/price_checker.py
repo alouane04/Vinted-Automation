@@ -41,6 +41,31 @@ NOISE_WORDS = (
     "chargeur seul",
 )
 
+ACCESSORY_NOISE_WORDS = (
+    "cartouche",
+    "cartouches",
+    "toner",
+    "ruban encre",
+    "recharge encre",
+    "sac aspirateur",
+    "brosse aspirateur",
+    "verre trempe",
+    "film protecteur",
+    "protecteur ecran",
+    "coque",
+    "etui",
+    "couvercle seul",
+)
+
+
+def _is_session_refresh_or_block(html_text: str) -> bool:
+    if not html_text:
+        return True
+    head = html_text[:4000]
+    if "<title>Session refresh</title>" in head or "Session refresh" in head[:1500]:
+        return True
+    return "Just a moment..." in head or "Enable JavaScript and cookies" in head
+
 
 def _normalize(text: str) -> str:
     decomposed = unicodedata.normalize("NFKD", (text or "").lower())
@@ -76,6 +101,7 @@ class VintedPriceChecker:
     ) -> None:
         self.timeout = timeout
         self.cache_ttl_sec = cache_ttl_sec
+        self.cookie_max_age_sec = 1800
         self.cookie_file = cookie_file or os.path.join(
             tempfile.gettempdir(), "vinted_bot_cookies.txt"
         )
@@ -135,6 +161,16 @@ class VintedPriceChecker:
         resp = self.session.get(url, timeout=self.timeout)
         return resp.status_code, resp.text
 
+    def _reset_cookies_if_stale(self, force: bool = False) -> None:
+        if not self.cookie_file or not os.path.exists(self.cookie_file):
+            return
+        try:
+            age = time.time() - os.path.getmtime(self.cookie_file)
+            if force or age > self.cookie_max_age_sec:
+                os.remove(self.cookie_file)
+        except OSError:
+            pass
+
     def _search_single_query(self, query: str, limit: int = 35) -> tuple[int, list[dict]]:
         cache_key = f"{_normalize(query)}:{limit}"
         now = time.time()
@@ -143,10 +179,21 @@ class VintedPriceChecker:
             if cached and (now - cached[0]) < self.cache_ttl_sec:
                 return 200, cached[1]
 
+            self._reset_cookies_if_stale(force=False)
             url = self.build_search_url(query)
             status_code, html_text = self._fetch_html(url)
+
+            if status_code in (401, 403) or (
+                status_code == 200 and _is_session_refresh_or_block(html_text)
+            ):
+                self._reset_cookies_if_stale(force=True)
+                status_code, html_text = self._fetch_html(url)
+
             if status_code != 200:
                 return status_code, []
+
+            if _is_session_refresh_or_block(html_text):
+                return 403, []
 
             parsed = self.parse_catalog_html(html_text, limit=limit)
             self._cache[cache_key] = (time.time(), parsed)
@@ -184,10 +231,15 @@ class VintedPriceChecker:
                 if status_code != 200:
                     continue
 
+                nquery = _normalize(query)
                 clean = [
                     it
                     for it in raw_items
                     if not any(noise in _normalize(it.get("title", "")) for noise in NOISE_WORDS)
+                    and not any(
+                        acc in _normalize(it.get("title", "")) and acc not in nquery
+                        for acc in ACCESSORY_NOISE_WORDS
+                    )
                 ]
                 if not clean and raw_items:
                     clean = raw_items
