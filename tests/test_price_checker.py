@@ -149,3 +149,34 @@ class TestHtmlParsingAndCurl:
         assert not cookie_path.exists()
         assert res["found"] is True
         assert res["median"] == 16.0
+
+    def test_accessory_query_excludes_main_items_and_bundles(self):
+        bag_html = """
+        <div data-testid="grid-item">
+          <a data-testid="i1--overlay-link" href="/items/1-housse">
+            <div title="Housse de guitare 3/4, marque: Tobago, 10.00 €"></div>
+          </a>
+        </div>
+        <div data-testid="grid-item">
+          <a data-testid="i2--overlay-link" href="/items/2-etui">
+            <div title="Étui guitare souple, marque: Sans marque, 12.00 €"></div>
+          </a>
+        </div>
+        <div data-testid="grid-item">
+          <a data-testid="i3--overlay-link" href="/items/3-guitare">
+            <div title="Guitare 3/4 Yamaha avec sa housse, marque: Yamaha, 65.00 €"></div>
+          </a>
+        </div>
+        <div data-testid="grid-item">
+          <a data-testid="i4--overlay-link" href="/items/4-guitare2">
+            <div title="Guitare classique + housse Tobago, marque: Stagg, 50.00 €"></div>
+          </a>
+        </div>
+        """
+        checker = VintedPriceChecker()
+        with patch.object(checker, "_fetch_html", return_value=(200, bag_html)):
+            res = checker.search_prices(["housse guitare 3 4"], min_matches=2)
+        assert res["found"] is True
+        assert res["count"] == 2
+        assert res["max"] == 12.0
+        assert res["median"] == 11.0

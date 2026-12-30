@@ -57,6 +57,52 @@ ACCESSORY_NOISE_WORDS = (
     "couvercle seul",
 )
 
+ACCESSORY_HEAD_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("housse", "housses", "etui", "etuis", "gigbag"),
+    ("sacoche", "sacoches", "pochette", "pochettes", "mallette", "mallettes"),
+    ("sac", "sacs"),
+    ("coque", "coques", "bumper"),
+    ("bache", "baches"),
+    ("support", "supports", "pied", "pieds", "trepied", "trepieds"),
+    ("sangle", "sangles", "bandouliere"),
+    ("couvercle", "couvercles"),
+    ("cable", "cables", "cordon"),
+    ("chargeur", "chargeurs", "adaptateur", "adaptateurs", "alimentation"),
+    ("telecommande", "telecommandes"),
+    ("batterie", "batteries"),
+    ("verseuse", "carafe", "bol"),
+)
+
+_BUNDLE_PREFIX_RE = re.compile(
+    r"(?:^|\W)(?:avec|et|plus|inclus|incluse|fourni|fournie|vendu\s+avec|vendue\s+avec|livre\s+avec|livree\s+avec)"
+    r"(?:\s+(?:sa|son|ses|un|une|le|la|les|de|du|des|l'))?\s*$"
+)
+_BUNDLE_SUFFIX_RE = re.compile(r"^\s+(?:inclus|incluse|fourni|fournie)(?!\w)")
+
+
+def _matching_head_groups(nquery: str) -> list[tuple[str, ...]]:
+    return [
+        group
+        for group in ACCESSORY_HEAD_GROUPS
+        if any(re.search(rf"(?<!\w){re.escape(term)}(?!\w)", nquery) for term in group)
+    ]
+
+
+def _title_matches_accessory_head(ntitle: str, groups: list[tuple[str, ...]]) -> bool:
+    for group in groups:
+        for term in group:
+            for m in re.finditer(rf"(?<!\w){re.escape(term)}(?!\w)", ntitle):
+                prefix = ntitle[: m.start()]
+                suffix = ntitle[m.end() :]
+                if "+" in prefix:
+                    continue
+                if _BUNDLE_PREFIX_RE.search(prefix):
+                    continue
+                if _BUNDLE_SUFFIX_RE.search(suffix):
+                    continue
+                return True
+    return False
+
 
 def _is_session_refresh_or_block(html_text: str) -> bool:
     if not html_text:
@@ -232,16 +278,26 @@ class VintedPriceChecker:
                     continue
 
                 nquery = _normalize(query)
+                head_groups = _matching_head_groups(nquery)
+                active_acc_terms = {term for group in head_groups for term in group}
                 clean = [
                     it
                     for it in raw_items
                     if not any(noise in _normalize(it.get("title", "")) for noise in NOISE_WORDS)
                     and not any(
-                        acc in _normalize(it.get("title", "")) and acc not in nquery
+                        acc in _normalize(it.get("title", ""))
+                        and acc not in nquery
+                        and acc not in active_acc_terms
                         for acc in ACCESSORY_NOISE_WORDS
                     )
+                    and (
+                        not head_groups
+                        or _title_matches_accessory_head(
+                            _normalize(it.get("title", "")), head_groups
+                        )
+                    )
                 ]
-                if not clean and raw_items:
+                if not clean and raw_items and not head_groups:
                     clean = raw_items
 
                 prices = sorted(it["price_eur"] for it in clean if it.get("price_eur") is not None)
